@@ -1,0 +1,24 @@
+# Ignore everything by default
+*
+
+#
+# Whitelist specifics
+#
+
+# Ancillaries
+!.gitignore
+!README.md
+
+# Sources
+!*.cu
+!*.c
+!*.cpp
+!*.cuh
+!*.h
+!*.hpp
+!*.m
+
+# VS Studio Files
+!*.slnx
+!*.vcxproj
+!*.vcxproj.filters

@@ -1,0 +1,402 @@
+﻿// CUDA API includes
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>  // note that this is mostly for VS variable deduction - nvcc includes this by default
+
+// For cuFFT(Dx)
+#define USE_DX  // quick switch to turn off Dx if it gives trouble under MSVC
+#include <cufft.h>
+#include <cuComplex.h>
+#ifdef USE_DX
+#include <cufftdx.hpp>
+#endif
+
+// Other includes
+#include <bit>
+#include <vector>
+#include <memory>
+#include <iostream>
+#include <algorithm>
+#include <stdexcept>
+#include <type_traits>
+
+// Simplifications
+using std::vector;
+using std::cout;
+
+
+//
+// Boiler plate setup
+//
+
+// Concept: a restriction to a template typename param - used to restrict FFT types to float, double
+template<typename T>
+concept fp_precision = std::is_same_v<T, float> || std::is_same_v<T, double>;
+
+template<typename C>
+concept cplx_precision = std::is_same_v<C, float2> || std::is_same_v<C, double2>;
+
+template<fp_precision T>  // Define complex type associated with FP precision
+using cplx_t = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
+
+template<fp_precision T>
+constexpr cufftType cufft_type{ std::is_same_v<T, float> ? CUFFT_R2C : CUFFT_D2Z };
+
+
+// Global variables
+constexpr unsigned fft_size{ 32 };            // for this application, fixed size ffts - user input checked at runtime
+constexpr unsigned block_size{ std::clamp(fft_size, 32u, 1024u) };
+constexpr unsigned fft_per_blk{ block_size / fft_size };
+constexpr unsigned fft_out_size{ fft_size/2 + 1 };
+constexpr unsigned shuffle_size{ std::min(std::bit_ceil(fft_size), 32u) };
+constexpr unsigned n_warp_sums{ (block_size + 31) / 32 };  // guaranteed to be less than/equal to 32 because fft < block
+constexpr unsigned reduction_sz{ std::bit_ceil(n_warp_sums) };
+
+template<fp_precision T> __constant__ T         window_d[fft_size]; // window, optionally applied, to enforce periodicity
+template<fp_precision T> __constant__ cplx_t<T> filter_d[fft_size]; // filter, normalization value, and exponential taking mode \tilde{m} to real space
+
+float last_time_ms{};
+
+#ifdef USE_DX
+template<fp_precision T> using fft_dx = decltype(  // cuFFTDx type analogous to plans used by host-launched cuFFT
+	cufftdx::Size<fft_size>() + 
+	cufftdx::Precision<T>() + 
+	cufftdx::Type<cufftdx::fft_type::r2c>() + 
+	cufftdx::Direction<cufftdx::fft_direction::forward>() + 
+	//cufftdx::ElementsPerThread<1>() +      // with these two lines, "Configuration not supported"
+	//cufftdx::FFTsPerBlock<fft_per_blk>() + 
+	cufftdx::RealFFTOptions<
+		cufftdx::complex_layout::full,
+		cufftdx::real_mode::normal>() +
+	cufftdx::SM<1200>() + 
+	cufftdx::Block());
+#endif
+
+// Project Includes
+#include "FFT_Settings.cuh"
+std::unique_ptr<FFT_Settings> settings{ nullptr };
+
+
+//
+// CUDA Kernels and Device Functions
+// 
+
+// *, +, *=, += operator definitions for complex types
+template<cplx_precision C>
+__host__ __device__ __forceinline__ C operator*(const C& a, const C& b)
+{
+	return { a.x * b.x - a.y * b.y,
+		     a.x * b.y + a.y * b.x };
+}
+
+template<cplx_precision C>
+__host__ __device__ __forceinline__ C operator+(const C& a, const C& b)
+{
+	return { a.x + b.x,
+			 a.y + b.y };
+}
+
+template<cplx_precision C>
+__host__ __device__ __forceinline__ C& operator*=(C& a, const C& b)
+{
+	a = a * b;
+	return a;
+}
+
+template<cplx_precision C>
+__host__ __device__ __forceinline__ C& operator+=(C& a, const C& b)
+{
+	a.x += b.x;
+	a.y += b.y;
+	return a;
+}
+
+// template<fp_precision T, bool is_window> __device__ __forceinline__ void apply_window_filter_d
+//     Simple, inlined device function for multiplying window / filter function.  is_window = true
+//         evaluates type of data to float or double (T), whereas is_window = false evaluates to cplx_t<T>
+// 
+//     Inputs:
+//         data    : the data that the operation is being applied to
+//         i_local : local data index (element of the fft_size-element FFT - used to index window/filter arrays)
+template<fp_precision T, bool is_window>
+__device__ __forceinline__ void apply_window_filter_d(std::conditional_t<is_window, T&, cplx_t<T>&> data, unsigned i_local)
+{
+	if constexpr (is_window)
+		data *= window_d<T>[i_local];  // window is a real function applied to real data (pre FFT)
+	else
+		data *= filter_d<T>[i_local];  // filter is a cplx function applied to cplx data (after FFT)
+}
+
+template<fp_precision T, bool is_window>
+__global__ void apply_window_filter(std::conditional_t<is_window, T*, cplx_t<T>*> data, unsigned n_batch, 
+	                                const bool* do_window=nullptr, unsigned n_mesh=0)
+{
+	unsigned i_thd{ blockDim.x * blockIdx.x + threadIdx.x };
+	constexpr unsigned stride{ is_window ? fft_size : fft_out_size };
+	unsigned i_local{ i_thd % stride };
+
+	if (i_thd >= size_t(n_batch) * stride)
+		return;
+
+	std::conditional_t<is_window, T, cplx_t<T>> d{ data[i_thd] };
+	if constexpr (is_window)
+	{
+		unsigned i_mesh{ (i_thd / fft_size) % n_mesh };
+		if (do_window[i_mesh])
+			apply_window_filter_d<T, is_window>(d, i_local);
+	}
+	else
+		apply_window_filter_d<T, is_window>(d, i_local);
+
+	data[i_thd] = d;
+}
+
+//
+// To Do: documentation
+//
+template<fp_precision T>
+__device__ __forceinline__ cplx_t<T> warp_reduce_sum(cplx_t<T> value)
+{
+	#pragma unroll
+	for (unsigned stride = shuffle_size/2; stride > 0; stride >>= 1)
+	{
+		value.x += __shfl_down_sync(0xffffffffu, value.x, stride, shuffle_size);
+		value.y += __shfl_down_sync(0xffffffffu, value.y, stride, shuffle_size);
+	}
+
+	return value;
+}
+
+// template<fp_precision T> __device__ void reduce_fourier_coeffs_d
+//     Reduce fft_size elements of each batched FFT.  Allows consolidation of each mode's contribution
+//         to the single toroidal angle we're evaluating at (see documentation at top for algo), yielding
+//         the filtered real space value at the plane's toroidal angle.
+template<fp_precision T>
+__device__ __forceinline__ void reduce_fourier_coeffs_d(cplx_t<T>& data)
+{
+	static_assert(fft_size <= block_size);  // ffts larger than max block size not supported
+
+	data = warp_reduce_sum<T>(data);   // warp size - maximum allowed for shuffle intrinsics
+
+	if constexpr (fft_size > 32)      // block and potentially device size - uses shared if block size, global if device size
+	{	
+		__shared__ cplx_t<T> sums[n_warp_sums];
+		unsigned warp{ threadIdx.x / 32 };
+		unsigned lane{ threadIdx.x % 32 };
+
+		if (lane == 0)     // warp-local index (lane) 0
+			sums[warp] = data;
+		__syncthreads();
+
+		if (warp == 0)     // since fft fits within one block, warp 0 is guaranteed to be able to reduce all values
+		{
+			data = (lane < n_warp_sums) ? sums[lane] : cplx_t<T>{ 0.0, 0.0 };  // pad data to allow one final shuffle reduce
+
+			#pragma unroll
+			for (unsigned stride = reduction_sz/2; stride > 0; stride >>= 1)
+			{
+				data.x += __shfl_down_sync(0xffffffffu, data.x, stride);
+				data.y += __shfl_down_sync(0xffffffffu, data.y, stride);
+			}
+		}
+	}
+}
+
+template<fp_precision T>
+__global__ void reduce_fourier_coeffs(cplx_t<T>* data, T* dataout, T* dataout_imag, unsigned n_batch)
+{
+	const unsigned i_thd{ blockDim.x * blockIdx.x + threadIdx.x };
+	const unsigned i_fft{ i_thd / fft_size };
+	const unsigned i_local{ i_thd % fft_size };
+
+	cplx_t<T> d{};
+	if (i_fft < n_batch && i_local < fft_out_size)
+	{
+		d = data[size_t(i_fft) * fft_out_size + i_local];
+
+		if (i_local != 0 && !(fft_size % 2 == 0 && i_local == fft_size / 2))
+		{
+			d.x *= T{2};
+			d.y = T{0};
+		}
+	}
+
+	reduce_fourier_coeffs_d<T>(d);
+	
+	if (i_local == 0 && i_fft < n_batch)
+	{
+		dataout[i_fft] = d.x;
+		dataout_imag[i_fft] = d.y;
+	}
+}
+
+
+#ifdef USE_DX
+// apply fourier filter for the case of cuFFTDx - filter coeffs contain normalization
+// the param "real_out_imag" is for testing purposes / debugging - I would remove from a production code
+template<fp_precision T>
+__global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* real_out, T* real_out_imag,
+	                              unsigned n_batch, unsigned n_mesh)
+{
+	//static_assert(fft_dx<T>::block_dim.x == fft_size);
+	//static_assert(fft_dx<T>::block_dim.y == fft_per_blk);
+	static_assert(fft_dx<T>::block_dim.z == 1);
+	static_assert(!fft_dx<T>::requires_workspace);
+
+	const unsigned i_fft{ blockIdx.x * fft_per_blk + threadIdx.y };
+	const unsigned i_thd{ i_fft * fft_size + threadIdx.x };
+
+	cplx_t<T> val[fft_dx<T>::storage_size]{};
+
+	if (i_fft < n_batch)
+	{
+		val[0].x = real_in[i_thd];
+
+		if (do_window[i_fft % n_mesh])
+			apply_window_filter_d<T, true>(val[0].x, threadIdx.x);
+	}
+
+	extern __shared__ __align__(16) unsigned char smem[]; // align 16 will handle SP and DP FP
+	fft_dx<T>().execute(val, smem);
+
+	apply_window_filter_d<T, false>(val[0], threadIdx.x); // applies 1) filter, 2) normalization, 3) exp factor
+
+	reduce_fourier_coeffs_d<T>(val[0]);  // only thread 0, local to each fft, has valid values here
+
+	if (threadIdx.x == 0 && i_fft < n_batch)
+	{
+		real_out[i_fft] = val[0].x;  // throw out .y since these are real to real transforms
+		real_out_imag[i_fft] = val[0].y;
+	}
+}
+#endif
+
+//
+// Host functions
+//
+
+//template<fp_precision T>
+//__global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* real_out, T* real_out_imag,
+//	unsigned n_batch, unsigned n_mesh, unsigned mres_q, unsigned dm)
+
+template<typename T>
+void execute_filter(T* datain, T* dataout, T* dataout_imag, bool* do_window,
+	unsigned n_fft, unsigned n_batch, unsigned mres, T dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
+{
+	if (n_fft != fft_size)
+		throw std::invalid_argument("Unsupported FFT size");
+
+	// Initialize cuFFT plan, memory
+	if (!settings || !settings->is_same(n_batch, mres, dm, n_mesh, n_plane, cufft_type<T>))
+	{
+		settings.reset();
+		settings = std::make_unique<FFT_Settings_T<T>>(n_batch, mres, dm, n_mesh, n_plane);
+	}
+
+	auto* setT = static_cast<FFT_Settings_T<T>*>(settings.get());
+
+	check_cuda_api(cudaMemcpyAsync(setT->data_in_d, datain, sizeof(T) * fft_size * n_batch,
+		                           cudaMemcpyHostToDevice, setT->stream), "Cuda Memcpy to device failed");
+	check_cuda_api(cudaMemcpyAsync(setT->do_window_d, do_window, sizeof(bool) * n_mesh,
+		                           cudaMemcpyHostToDevice, setT->stream), "Cuda Memcpy to device failed");
+	
+	const unsigned n_blocks{ (n_batch + fft_per_blk - 1) / fft_per_blk };
+	const dim3 grid{ n_blocks, 1, 1 };
+
+	last_time_ms = 0.0f;
+	check_cuda_api(cudaEventRecord(setT->start, setT->stream), "Start event record failed");
+	
+	#ifndef USE_DX
+	use_dx = false;
+	#endif
+	
+	if (use_dx)
+	{
+		#ifdef USE_DX
+		fourier_filter_dx<T><<< grid, fft_dx<T>::block_dim, fft_dx<T>::shared_memory_size, setT->stream >>>
+			(setT->data_in_d, setT->do_window_d, setT->data_out_d, setT->data_out_imag_d, n_batch, n_mesh);
+		check_cuda_api(cudaGetLastError(), "cuFFTDx Fourier filter kernel failed");
+
+		// debug output
+		using FFT = fft_dx<T>;
+
+		std::cout
+			<< "Elements per thread: " << FFT::elements_per_thread << '\n'
+			<< "Input EPT:           " << FFT::input_ept << '\n'
+			<< "Output EPT:          " << FFT::output_ept << '\n'
+			<< "Storage size:        " << FFT::storage_size << '\n'
+			<< "Stride:              " << FFT::stride << '\n'
+			<< "Block dim x:         " << FFT::block_dim.x << '\n'
+			<< "Block dim y:         " << FFT::block_dim.y << '\n';
+		#endif
+	}
+	else
+	{
+		const dim3 block{ fft_size * fft_per_blk, 1, 1 };
+		const size_t filter_grid{ (size_t(n_batch) * fft_out_size + block.x - 1) / block.x };
+
+		apply_window_filter<T, true><<< grid, block, 0, setT->stream >>>
+			(setT->data_in_d, n_batch, setT->do_window_d, n_mesh);
+		check_cuda_api(cudaGetLastError(), "Window apply kernel failed");
+
+		cufftResult status;
+		if constexpr (std::is_same_v<T, float>)
+			status = cufftExecR2C(setT->plan_m, setT->data_in_d, setT->data_fft_d);
+		else
+			status = cufftExecD2Z(setT->plan_m, setT->data_in_d, setT->data_fft_d);
+		check_cufft_api(status, "cuFFT execution failed");
+
+		apply_window_filter<T, false><<< filter_grid, block, 0, setT->stream >>>(setT->data_fft_d, n_batch);
+		check_cuda_api(cudaGetLastError(), "Filter apply kernel failed");
+
+		reduce_fourier_coeffs<T><<< grid, block, 0, setT->stream >>>
+			(setT->data_fft_d, setT->data_out_d, setT->data_out_imag_d, n_batch);
+		check_cuda_api(cudaGetLastError(), "Reduction kernel failed");
+	}
+	check_cuda_api(cudaEventRecord(setT->stop, setT->stream), "Stop event record failed");
+	check_cuda_api(cudaStreamSynchronize(setT->stream), "Stream synchronize failed");
+
+	cudaEventElapsedTime(&last_time_ms, setT->start, setT->stop);  // get time of last execution
+
+	check_cuda_api(cudaMemcpy(dataout, setT->data_out_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
+		"Cuda Memcpy to host failed");
+	check_cuda_api(cudaMemcpy(dataout_imag, setT->data_out_imag_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
+		"Cuda Memcpy to host failed");
+}
+
+//
+// External interface (C-style)
+//
+extern "C"
+{
+	__declspec(dllexport)
+	void execute_filter_DBL(double* datain, double* dataout, double* dataout_imag, bool* do_window,
+		unsigned n_fft, unsigned n_batch, unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
+	{
+		execute_filter<double>(datain, dataout, dataout_imag, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
+	}
+
+	__declspec(dllexport)
+	void execute_filter_FLT(float* datain, float* dataout, float* dataout_imag, bool* do_window,
+		unsigned n_fft, unsigned n_batch, unsigned mres, float dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
+	{
+		execute_filter<float>(datain, dataout, dataout_imag, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
+	}
+
+	__declspec(dllexport)
+	void cleanup()
+	{
+		settings.reset();  // RAII handles all cleanup
+	}
+
+	__declspec(dllexport)
+	float get_elapsed_time()
+	{
+		return last_time_ms;
+	}
+
+	__declspec(dllexport)
+	void* get_settings_pointer()
+	{
+		return settings.get();
+	}
+}

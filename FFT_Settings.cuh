@@ -59,12 +59,17 @@ struct FFT_Settings_T : public FFT_Settings
 				"cudaMalloc (data_in_d) failed");
 			check_cuda_api(cudaMalloc((void**) &data_out_d, size_t(n_batch) * sizeof(T)),
 				"cudaMalloc (data_out_d) failed");
-			check_cuda_api(cudaMalloc((void**) &data_out_imag_d, size_t(n_batch) * sizeof(T)),
-				"cudaMalloc (data_out_imag_d) failed");
 			check_cuda_api(cudaMalloc((void**) &data_fft_d, size_t(n_batch) * (fft_size/2+1) * sizeof(cplx_t<T>)),
 				"cudaMalloc (data_fft_d) failed");
 			check_cuda_api(cudaMalloc((void**) &do_window_d, size_t(n_mesh) * sizeof(bool)),
 				"cudaMalloc (do_window_d) failed");
+
+			#ifdef _DEBUG
+			check_cuda_api(cudaMalloc((void**) &data_out_imag_d, size_t(n_batch) * sizeof(T)),
+				"cudaMalloc (data_out_imag_d) failed");
+			#else
+			data_out_imag_d = nullptr; // not used on device if not _DEBUG defined
+			#endif
 
 			check_cuda_api(cudaStreamCreate(&stream), "Cuda stream create failed");
 			check_cuda_api(cudaEventCreate(&start), "Cuda event create (start) failed");

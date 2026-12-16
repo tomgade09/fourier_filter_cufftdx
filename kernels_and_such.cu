@@ -1,4 +1,4 @@
-﻿/* DOCUMENTATION
+/* DOCUMENTATION
 # cuFFT(Dx) Fourier Filter with Single-Point Reconstruction
 
 ## Overview
@@ -91,6 +91,7 @@ Tom Gade, University of Minnesota, 14 December 2026 (initial commit)
 #endif
 
 // Other includes
+#include <cstring>
 #include <bit>
 #include <vector>
 #include <memory>
@@ -154,6 +155,21 @@ template<fp_precision T> using fft_dx = decltype(  // cuFFTDx type analogous to 
 // Project Includes
 #include "FFT_Settings.cuh"
 std::unique_ptr<FFT_Settings> settings{ nullptr };
+
+#ifdef _DEBUG
+template<fp_precision T>
+vector<T> step0{};
+
+template<cplx_precision C>
+vector<C> step1{};
+
+template<cplx_precision C>
+vector<C> step2{};
+
+template<fp_precision T>
+vector<T> step3{};
+#endif
+
 
 
 //
@@ -305,7 +321,9 @@ __global__ void reduce_fourier_coeffs(cplx_t<T>* data, T* dataout, T* dataout_im
 	if (i_local == 0 && i_fft < n_batch)
 	{
 		dataout[i_fft] = d.x;
+		#ifdef _DEBUG
 		dataout_imag[i_fft] = d.y;
+		#endif
 	}
 }
 
@@ -345,10 +363,14 @@ __global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* re
 	if (threadIdx.x == 0 && i_fft < n_batch)
 	{
 		real_out[i_fft] = val[0].x;  // throw out .y since these are real to real transforms
+		#ifdef _DEBUG
 		real_out_imag[i_fft] = val[0].y;
+		#endif
 	}
 }
 #endif
+
+
 
 //
 // Host functions
@@ -359,7 +381,7 @@ __global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* re
 //	unsigned n_batch, unsigned n_mesh, unsigned mres_q, unsigned dm)
 
 template<typename T>
-void execute_filter(T* datain, T* dataout, T* dataout_imag, bool* do_window,
+void execute_filter(T* datain, T* dataout, bool* do_window,
 	unsigned n_fft, unsigned n_batch, unsigned mres, T dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
 {
 	if (n_fft != fft_size)
@@ -397,7 +419,11 @@ void execute_filter(T* datain, T* dataout, T* dataout_imag, bool* do_window,
 		check_cuda_api(cudaGetLastError(), "cuFFTDx Fourier filter kernel failed");
 
 		// debug output
-		#ifdef DEBUG
+		#ifdef _DEBUG
+		step0<T>.clear();
+		step1<cplx_t<T>>.clear();
+		step2<cplx_t<T>>.clear();
+
 		using FFT = fft_dx<T>;
 
 		std::cout
@@ -420,6 +446,11 @@ void execute_filter(T* datain, T* dataout, T* dataout_imag, bool* do_window,
 			(setT->data_in_d, n_batch, setT->do_window_d, n_mesh);
 		check_cuda_api(cudaGetLastError(), "Window apply kernel failed");
 
+		#ifdef _DEBUG
+		step0<T>.resize(size_t(fft_size) * n_batch);
+		check_cuda_api(cudaMemcpyAsync(step0<T>.data(), setT->data_in_d, sizeof(T) * fft_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
+		#endif
+
 		cufftResult status;
 		if constexpr (std::is_same_v<T, float>)
 			status = cufftExecR2C(setT->plan_m, setT->data_in_d, setT->data_fft_d);
@@ -427,8 +458,18 @@ void execute_filter(T* datain, T* dataout, T* dataout_imag, bool* do_window,
 			status = cufftExecD2Z(setT->plan_m, setT->data_in_d, setT->data_fft_d);
 		check_cufft_api(status, "cuFFT execution failed");
 
+		#ifdef _DEBUG
+		step1<cplx_t<T>>.resize(size_t(fft_out_size) * n_batch);
+		check_cuda_api(cudaMemcpyAsync(step1<cplx_t<T>>.data(), setT->data_fft_d, sizeof(cplx_t<T>) * fft_out_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
+		#endif
+
 		apply_window_filter<T, false><<< filter_grid, block, 0, setT->stream >>>(setT->data_fft_d, n_batch);
 		check_cuda_api(cudaGetLastError(), "Filter apply kernel failed");
+
+		#ifdef _DEBUG
+		step2<cplx_t<T>>.resize(size_t(fft_out_size) * n_batch);
+		check_cuda_api(cudaMemcpyAsync(step2<cplx_t<T>>.data(), setT->data_fft_d, sizeof(cplx_t<T>) * fft_out_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
+		#endif
 
 		reduce_fourier_coeffs<T><<< grid, block, 0, setT->stream >>>
 			(setT->data_fft_d, setT->data_out_d, setT->data_out_imag_d, n_batch);
@@ -441,8 +482,12 @@ void execute_filter(T* datain, T* dataout, T* dataout_imag, bool* do_window,
 
 	check_cuda_api(cudaMemcpy(dataout, setT->data_out_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
 		"Cuda Memcpy to host failed");
-	check_cuda_api(cudaMemcpy(dataout_imag, setT->data_out_imag_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
+	
+	#ifdef _DEBUG
+	step3<T>.resize(n_batch);
+	check_cuda_api(cudaMemcpy(step3<T>.data(), setT->data_out_imag_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
 		"Cuda Memcpy to host failed");
+	#endif
 }
 
 //
@@ -451,17 +496,17 @@ void execute_filter(T* datain, T* dataout, T* dataout_imag, bool* do_window,
 extern "C"
 {
 	__declspec(dllexport)
-	void execute_filter_DBL(double* datain, double* dataout, double* dataout_imag, bool* do_window,
+	void execute_filter_DBL(double* datain, double* dataout, bool* do_window,
 		unsigned n_fft, unsigned n_batch, unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
 	{
-		execute_filter<double>(datain, dataout, dataout_imag, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
+		execute_filter<double>(datain, dataout, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
 	}
 
 	__declspec(dllexport)
-	void execute_filter_FLT(float* datain, float* dataout, float* dataout_imag, bool* do_window,
+	void execute_filter_FLT(float* datain, float* dataout, bool* do_window,
 		unsigned n_fft, unsigned n_batch, unsigned mres, float dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
 	{
-		execute_filter<float>(datain, dataout, dataout_imag, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
+		execute_filter<float>(datain, dataout, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
 	}
 
 	__declspec(dllexport)
@@ -481,4 +526,63 @@ extern "C"
 	{
 		return settings.get();
 	}
+
+	// Mostly for debug use
+	// rgn:
+	//     - 0: post-windowing, cuFFT (not Dx)
+	//     - 1: post-transform, cuFFT (not Dx)
+	//     - 2: post-filter/norm/exp, cuFFT (not Dx)
+	//     - 3: imaginary values, post ops, cuFFT (plus Dx)
+	#ifdef _DEBUG
+	__declspec(dllexport)
+	void get_memory_region(void* arrout, unsigned n_bytes, unsigned rgn, bool dbl)
+	{
+		try
+		{
+			auto check_sz = [arrout](size_t expect, size_t truth)
+			{
+				if (expect != truth || !arrout || truth == 0)
+					throw std::runtime_error("");
+			};  // check for size expected by caller, throw if fail
+
+			auto copy_mem = [&]<fp_precision T>()
+			{
+				switch (rgn)
+				{
+					case 0:
+						check_sz(size_t(n_bytes), sizeof(T) * step0<T>.size());
+						std::memcpy(arrout, step0<T>.data(), n_bytes);
+						break;
+					case 1:
+						check_sz(size_t(n_bytes), sizeof(cplx_t<T>) * step1<cplx_t<T>>.size());
+						std::memcpy(arrout, step1<cplx_t<T>>.data(), n_bytes);
+						break;
+					case 2:
+						check_sz(size_t(n_bytes), sizeof(cplx_t<T>) * step2<cplx_t<T>>.size());
+						std::memcpy(arrout, step2<cplx_t<T>>.data(), n_bytes);
+						break;
+					case 3:
+						check_sz(size_t(n_bytes), sizeof(T) * step3<T>.size());
+						std::memcpy(arrout, step3<T>.data(), n_bytes);
+						break;
+					default:
+						throw std::runtime_error("");
+				}
+			};
+
+			if (!dbl) // get float arrays
+			{
+				copy_mem.operator()<float>();
+			}
+			else      // get double arrays
+			{
+				copy_mem.operator()<double>();
+			}
+		}
+		catch (...)
+		{
+			std::cout << "Caller expects wrong size (0: FP, 1: FP2, 2: FP2, 3: FP), or has specifed invalid memory region (valid: 0-3).  No changes to memory made.";
+		}
+	}
+	#endif
 }

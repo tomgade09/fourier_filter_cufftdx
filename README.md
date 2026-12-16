@@ -2,13 +2,65 @@
 
 ## Overview
 
-A GPU-accelerated Fourier filtering library specialized for applications in which the filtered signal is needed at only a single point within each transform domain. Originally developed for magnetic field-aligned Fourier filtering, as employed in the XGC gyrokinetic particle-in-cell code, the implementation is geometry-independent and makes no explicit assumptions about magnetic fields, magnetic resonance, or safety factors.
+A GPU-accelerated Fourier filtering library specialized for applications in which the filtered signal is needed at only a single point within each transform domain.  Originally developed for magnetic field-aligned Fourier filtering, as employed in the XGC gyrokinetic particle-in-cell code.
 
-Unlike conventional Fourier filtering, single-point reconstruction does not require a complete inverse FFT. The Fourier filter, inverse transform phase factor, and normalization are consolidated into a single set of precomputed coefficients. Reconstruction then reduces to a weighted summation of the Fourier spectrum, replacing the inverse FFT butterfly operations with a parallel reduction.
+Unlike conventional Fourier filtering, single-point reconstruction does not require a complete inverse FFT. The Fourier filter, inverse transform phase factor, and normalization are consolidated into a single set of precomputed coefficients.  Reconstruction then reduces to a weighted summation of the Fourier spectrum, replacing the inverse FFT butterfly operations with a parallel reduction.
+
+## The Math
+
+A batch (index $b$) of n-element functions $f_b(\tilde{\theta})$ is optionally Hann-windowed to enforce periodicity, FFT forward transformed, filtered, and evaluated in real space at a single point $\tilde{\theta}_j = 2\pi j/n$, where $j=0,\ldots,n-1$ within the n-element domain.  That is:
+
+$$
+\Large
+\forall b:\quad
+\overline{f}_b(\tilde{\theta}_j) =
+\sum_{\tilde{n}}
+\left[
+	\exp{(i\tilde{n}\tilde{\theta}_j)} \cdot
+	G(\tilde{n}) \cdot
+	\mathcal{F}_{\tilde{n}}
+	\left(W_b(\tilde{\theta}) \cdot f_b(\tilde{\theta})\right)
+\right]
+$$
+
+where $`\mathcal{F}_{\tilde{n}}(f)=\sum_{j=0}^{n-1} [f(\tilde{\theta}_j) \cdot \exp(-i\tilde{n}\tilde{\theta}_j)]`$ is the (unnormalized) forward FFT operation for single mode $\tilde{n}$, overbar $\overline{\cdot}$ quantities correspond to Fourier filtered quantities, and tilde $\widetilde{\cdot}$ quantities correspond to variables in the FFT domain (size n).
+
+The optional periodic Hann window, employed to impose periodicity on $f_b$, is given by:
+
+$$
+\Large
+W_b(\tilde{\theta}) =
+\begin{cases}
+\frac{1}{2}\left[1-\cos(\tilde{\theta})\right],
+	& \text{windowing enabled} \\
+	1, & \text{otherwise}
+\end{cases}
+$$
+
+The normalized, smooth tanh-based spectral filter is given by:
+
+$$
+\Large
+G(\tilde{n}) = 
+\frac{1}{n}
+\frac{
+	1-\tanh\left(
+		\frac{|\tilde{n}|-\tilde{n}_{\mathrm{res}}}{\Delta \tilde{n}}
+	\right)
+}{
+	1+\tanh\left(
+		\frac{\tilde{n}_{\mathrm{res}}}{\Delta \tilde{n}}
+	\right)
+}
+$$
+
+Note that $`\tilde{\theta}_j`$ is a single location in the FFT domain (size n), whereas $\tilde{\theta}$ is a variable (FFT domain angular coordinate) of size n.  Therefore, the algorithm takes in a batch of FFT domains of size n (total size: $`n \cdot N_{batch}`$) and returns their Fourier filtered value at a single point within that domain for each domain in the batch (total size: $`N_{batch}`$).  This eliminates the need for a complete inverse FFT, replacing its butterfly operations with an element-wise multiplication followed by a reduction.
+
+Although this was designed for a particular magnetic field-aligned Fourier filtering, to be conducted in XGC, the algorithm is quite general and makes no assumptions about magnetic field geometry (including the presence of a $B$ field at all) or its associated concepts (resonant modes, safety factor, etc).
 
 ## Implementation
 
-Two CUDA implementations are provided:
+Two CUDA implementations are provided, selectable by an input boolean:
 
 - **cuFFT:** A conventional batched FFT implementation with separate kernels for windowing, spectral filtering, and reconstruction.
 - **cuFFTDx:** A fused implementation performing windowing, forward transformation, spectral filtering, and reconstruction within a single GPU kernel, eliminating intermediate global-memory transfers between these stages.

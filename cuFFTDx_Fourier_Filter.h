@@ -5,11 +5,11 @@
 extern "C" {
 #endif
 
-	void execute_filter_DBL(double* datain, double* dataout, bool* do_window,
-		unsigned n_fft, unsigned n_batch, unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, bool use_dx);
+	void execute_filter_DBL(double* datain, double* dataout, bool* do_window, unsigned n_fft, unsigned n_batch,
+		unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt, bool use_dx);
 
-	void execute_filter_FLT(float* datain, float* dataout, bool* do_window,
-		unsigned n_fft, unsigned n_batch, unsigned mres, float dm, unsigned n_mesh, unsigned n_plane, bool use_dx);
+	void execute_filter_FLT(float* datain, float* dataout, bool* do_window, unsigned n_fft, unsigned n_batch,
+		unsigned mres, float dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt, bool use_dx);
 
 	void cleanup();
 

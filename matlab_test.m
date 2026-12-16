@@ -5,12 +5,8 @@
 % This script vibe coded by codex.
 
 root = fileparts(mfilename('fullpath'));
-use_dx = strcmp(getenv('MATLAB_TEST_DX'), '1');
-config = getenv('MATLAB_TEST_CONFIG');
-
-if isempty(config)
-    config = 'Debug';
-end
+use_dx = true;
+config = 'Release';  % {'Release', 'Debug'}
 
 lib = 'fourier_filter_cufftdx';
 dll = fullfile(root, 'x64', config, [lib '.dll']);
@@ -64,6 +60,7 @@ n_trials = 3;
 all_pass = true;
 results = struct([]);
 case_id = 0;
+smooth_filter = true;
 
 for precision = {'double', 'single'}
     prec = precision{1};
@@ -100,8 +97,12 @@ for precision = {'double', 'single'}
     j = (0:n_fft-1)';
     m = j;
     m(m >= n_fft/2) = m(m >= n_fft/2) - n_fft;
-
-    G = (1 - tanh((abs(m) - mres) / dm)) / (1 + tanh(mres / dm));
+    
+    if smooth_filter
+        G = (1 - tanh((abs(m) - mres) / dm)) / (1 + tanh(mres / dm));
+    else
+        G = double(abs(m) <= mres);
+    end
     window = 0.5 * (1 - cos(2 * pi * j / n_fft));
 
     for window_case = {'none', 'mixed', 'all'}
@@ -144,7 +145,7 @@ for precision = {'double', 'single'}
 
             args = {p_in, p_out, p_window, uint32(n_fft), uint32(n_batch), ...
                 uint32(mres), cast(dm, prec), uint32(n_mesh), ...
-                uint32(n_plane), uint8(use_dx)};
+                uint32(n_plane), uint8(smooth_filter), uint8(use_dx)};
 
             for it = 1:n_warmup
                 calllib(lib, func, args{:});

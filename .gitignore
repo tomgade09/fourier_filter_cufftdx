@@ -1,4 +1,5 @@
 # Ignore everything by default
+# VS folder has a lot of junk that shouldn't be in a git repo
 *
 
 #
@@ -22,3 +23,10 @@
 !*.slnx
 !*.vcxproj
 !*.vcxproj.filters
+
+# Source-only benchmark package
+!/bench/
+!/bench/*.cu
+!/bench/*.cuh
+!/bench/build.cmd
+!/bench/README.md

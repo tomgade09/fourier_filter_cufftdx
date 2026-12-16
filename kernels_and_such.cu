@@ -138,13 +138,16 @@ template<fp_precision T> __constant__ cplx_t<T> filter_d[fft_size]; // filter, n
 float last_time_ms{};
 
 #ifdef USE_DX
-template<fp_precision T> using fft_dx = decltype(  // cuFFTDx type analogous to plans used by host-launched cuFFT
+// Tuned on RTX 5090 for batches of ~32,000 32-point transforms (normal/full layout).
+template<fp_precision T, unsigned EPT = (std::is_same_v<T, float> ? 8 : 32),
+	                     unsigned FPB = (std::is_same_v<T, float> ? 16 : 32)>
+using fft_dx = decltype(          // cuFFTDx type analogous to plans used by host-launched cuFFT
 	cufftdx::Size<fft_size>() + 
 	cufftdx::Precision<T>() + 
 	cufftdx::Type<cufftdx::fft_type::r2c>() + 
 	cufftdx::Direction<cufftdx::fft_direction::forward>() + 
-	//cufftdx::ElementsPerThread<1>() +      // with these two lines, "Configuration not supported"
-	//cufftdx::FFTsPerBlock<fft_per_blk>() + 
+	cufftdx::ElementsPerThread<EPT>() + // Supported block FFTs require at least two elements/thread.
+	cufftdx::FFTsPerBlock<FPB>() +
 	cufftdx::RealFFTOptions<
 		cufftdx::complex_layout::full,
 		cufftdx::real_mode::normal>() +
@@ -253,10 +256,10 @@ template<fp_precision T>
 __device__ __forceinline__ cplx_t<T> warp_reduce_sum(cplx_t<T> value)
 {
 	#pragma unroll
-	for (unsigned stride = shuffle_size/2; stride > 0; stride >>= 1)
+	for (unsigned delta = shuffle_size/2; delta > 0; delta >>= 1)
 	{
-		value.x += __shfl_down_sync(0xffffffffu, value.x, stride, shuffle_size);
-		value.y += __shfl_down_sync(0xffffffffu, value.y, stride, shuffle_size);
+		value.x += __shfl_down_sync(0xffffffffu, value.x, delta, shuffle_size);
+		value.y += __shfl_down_sync(0xffffffffu, value.y, delta, shuffle_size);
 	}
 
 	return value;
@@ -288,10 +291,10 @@ __device__ __forceinline__ void reduce_fourier_coeffs_d(cplx_t<T>& data)
 			data = (lane < n_warp_sums) ? sums[lane] : cplx_t<T>{ 0.0, 0.0 };  // pad data to allow one final shuffle reduce
 
 			#pragma unroll
-			for (unsigned stride = reduction_sz/2; stride > 0; stride >>= 1)
+			for (unsigned delta = reduction_sz/2; delta > 0; delta >>= 1)
 			{
-				data.x += __shfl_down_sync(0xffffffffu, data.x, stride);
-				data.y += __shfl_down_sync(0xffffffffu, data.y, stride);
+				data.x += __shfl_down_sync(0xffffffffu, data.x, delta);
+				data.y += __shfl_down_sync(0xffffffffu, data.y, delta);
 			}
 		}
 	}
@@ -330,43 +333,69 @@ __global__ void reduce_fourier_coeffs(cplx_t<T>* data, T* dataout, T* dataout_im
 
 #ifdef USE_DX
 // apply fourier filter for the case of cuFFTDx - filter coeffs contain normalization
-// the param "real_out_imag" is for testing purposes / debugging - I would remove from a production code
-template<fp_precision T>
-__global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* real_out, T* real_out_imag,
-	                              unsigned n_batch, unsigned n_mesh)
+// the param "imag_out" is for use during debug runs to check imaginary remainder - is a nullptr otherwise
+template<fp_precision T, class FFT = fft_dx<T>>
+__global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* real_out, T* imag_out,
+                                  unsigned n_batch, unsigned n_mesh)
 {
-	//static_assert(fft_dx<T>::block_dim.x == fft_size);
-	//static_assert(fft_dx<T>::block_dim.y == fft_per_blk);
-	static_assert(fft_dx<T>::block_dim.z == 1);
-	static_assert(!fft_dx<T>::requires_workspace);
+    static_assert(FFT::block_dim.z == 1 && !FFT::requires_workspace);
+    static_assert(FFT::stride == FFT::block_dim.x);
+    static_assert(FFT::stride <= 32 && (FFT::stride & (FFT::stride - 1)) == 0);
 
-	const unsigned i_fft{ blockIdx.x * fft_per_blk + threadIdx.y };
-	const unsigned i_thd{ i_fft * fft_size + threadIdx.x };
+	const unsigned i_fft{ blockIdx.x * FFT::ffts_per_block + threadIdx.y };
+    typename FFT::value_type val[FFT::storage_size]{};
 
-	cplx_t<T> val[fft_dx<T>::storage_size]{};
+	// to start with, data is real - reinterpret to real type for load from global
+    auto* real_p = reinterpret_cast<T*>(val);
 
-	if (i_fft < n_batch)
+	// mask threads so only valid memory regions get threads assigned
+    const bool valid = i_fft < n_batch;
+    const bool window = valid && do_window[i_fft % n_mesh];
+
+    #pragma unroll
+    for (unsigned i = 0; i < FFT::input_ept; i++)
 	{
-		val[0].x = real_in[i_thd];
+        unsigned j = threadIdx.x + i * FFT::stride;
+        if (valid && j < fft_size)
+		{
+			real_p[i] = real_in[i_fft * fft_size + j];
+            if (window)
+				real_p[i] *= window_d<T>[j];
+        }
+    }
 
-		if (do_window[i_fft % n_mesh])
-			apply_window_filter_d<T, true>(val[0].x, threadIdx.x);
-	}
+    extern __shared__ __align__(16) unsigned char smem[];
+    FFT().execute(val, smem); // All threads participate
 
-	extern __shared__ __align__(16) unsigned char smem[]; // align 16 will handle SP and DP FP
-	fft_dx<T>().execute(val, smem);
-
-	apply_window_filter_d<T, false>(val[0], threadIdx.x); // applies 1) filter, 2) normalization, 3) exp factor
-
-	reduce_fourier_coeffs_d<T>(val[0]);  // only thread 0, local to each fft, has valid values here
-
-	if (threadIdx.x == 0 && i_fft < n_batch)
+    cplx_t<T> sum{};
+    #pragma unroll
+    for (unsigned i = 0; i < FFT::output_ept; i++)
 	{
-		real_out[i_fft] = val[0].x;  // throw out .y since these are real to real transforms
+        unsigned j = threadIdx.x + i * FFT::stride;
+        if (j < fft_size)
+		{
+            const cplx_t<T> v{val[i].x, val[i].y};
+            sum += v * filter_d<T>[j];
+        }
+    }
+
+    // Each x-row is a separate FFT. Never shuffle across rows/batches.
+    const unsigned mask = __activemask();
+    #pragma unroll
+    for (unsigned delta = FFT::stride / 2; delta > 0; delta >>= 1)
+	{
+        sum.x += __shfl_down_sync(mask, sum.x, delta, FFT::stride);
+        sum.y += __shfl_down_sync(mask, sum.y, delta, FFT::stride);
+    }
+
+    if (threadIdx.x == 0 && valid)
+	{
+        real_out[i_fft] = sum.x;
+        
 		#ifdef _DEBUG
-		real_out_imag[i_fft] = val[0].y;
-		#endif
-	}
+        imag_out[i_fft] = sum.y;
+        #endif
+    }
 }
 #endif
 
@@ -381,17 +410,17 @@ __global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* re
 //	unsigned n_batch, unsigned n_mesh, unsigned mres_q, unsigned dm)
 
 template<typename T>
-void execute_filter(T* datain, T* dataout, bool* do_window,
-	unsigned n_fft, unsigned n_batch, unsigned mres, T dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
+void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsigned n_batch,
+	unsigned mres, T dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt, bool use_dx)
 {
 	if (n_fft != fft_size)
 		throw std::invalid_argument("Unsupported FFT size");
 
 	// Initialize cuFFT plan, memory
-	if (!settings || !settings->is_same(n_batch, mres, dm, n_mesh, n_plane, cufft_type<T>))
+	if (!settings || !settings->is_same(n_batch, mres, dm, n_mesh, n_plane, smooth_filt, cufft_type<T>))
 	{
 		settings.reset();
-		settings = std::make_unique<FFT_Settings_T<T>>(n_batch, mres, dm, n_mesh, n_plane);
+		settings = std::make_unique<FFT_Settings_T<T>>(n_batch, mres, dm, n_mesh, n_plane, smooth_filt);
 	}
 
 	auto* setT = static_cast<FFT_Settings_T<T>*>(settings.get());
@@ -408,13 +437,15 @@ void execute_filter(T* datain, T* dataout, bool* do_window,
 	check_cuda_api(cudaEventRecord(setT->start, setT->stream), "Start event record failed");
 	
 	#ifndef USE_DX
+	std::cout << "Not compiled with cuFFTDx.  Using cuFFT instead\n";
 	use_dx = false;
 	#endif
 	
 	if (use_dx)
 	{
 		#ifdef USE_DX
-		fourier_filter_dx<T><<< grid, fft_dx<T>::block_dim, fft_dx<T>::shared_memory_size, setT->stream >>>
+		const unsigned dx_blocks = (n_batch + fft_dx<T>::ffts_per_block - 1) / fft_dx<T>::ffts_per_block;
+		fourier_filter_dx<T><<< dx_blocks, fft_dx<T>::block_dim, fft_dx<T>::shared_memory_size, setT->stream >>>
 			(setT->data_in_d, setT->do_window_d, setT->data_out_d, setT->data_out_imag_d, n_batch, n_mesh);
 		check_cuda_api(cudaGetLastError(), "cuFFTDx Fourier filter kernel failed");
 
@@ -426,7 +457,8 @@ void execute_filter(T* datain, T* dataout, bool* do_window,
 
 		using FFT = fft_dx<T>;
 
-		std::cout
+		static bool printed = false;
+		if (!printed) std::cout
 			<< "Elements per thread: " << FFT::elements_per_thread << '\n'
 			<< "Input EPT:           " << FFT::input_ept << '\n'
 			<< "Output EPT:          " << FFT::output_ept << '\n'
@@ -434,6 +466,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window,
 			<< "Stride:              " << FFT::stride << '\n'
 			<< "Block dim x:         " << FFT::block_dim.x << '\n'
 			<< "Block dim y:         " << FFT::block_dim.y << '\n';
+		printed = true;
 		#endif		
 		#endif
 	}
@@ -496,17 +529,17 @@ void execute_filter(T* datain, T* dataout, bool* do_window,
 extern "C"
 {
 	__declspec(dllexport)
-	void execute_filter_DBL(double* datain, double* dataout, bool* do_window,
-		unsigned n_fft, unsigned n_batch, unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
+	void execute_filter_DBL(double* datain, double* dataout, bool* do_window, unsigned n_fft, unsigned n_batch,
+		unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt, bool use_dx)
 	{
-		execute_filter<double>(datain, dataout, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
+		execute_filter<double>(datain, dataout, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, smooth_filt, use_dx);
 	}
 
 	__declspec(dllexport)
-	void execute_filter_FLT(float* datain, float* dataout, bool* do_window,
-		unsigned n_fft, unsigned n_batch, unsigned mres, float dm, unsigned n_mesh, unsigned n_plane, bool use_dx)
+	void execute_filter_FLT(float* datain, float* dataout, bool* do_window, unsigned n_fft, unsigned n_batch,
+		unsigned mres, float dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt, bool use_dx)
 	{
-		execute_filter<float>(datain, dataout, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, use_dx);
+		execute_filter<float>(datain, dataout, do_window, n_fft, n_batch, mres, dm, n_mesh, n_plane, smooth_filt, use_dx);
 	}
 
 	__declspec(dllexport)

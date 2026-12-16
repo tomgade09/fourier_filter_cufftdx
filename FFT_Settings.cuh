@@ -24,7 +24,8 @@ __forceinline__ void check_cufft_api(cufftResult status, const char* msg)
 struct FFT_Settings
 {
 	virtual ~FFT_Settings() = default;
-	virtual bool is_same(unsigned n_batch, unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, cufftType type) const = 0;
+	virtual bool is_same(unsigned n_batch, unsigned mres, double dm, unsigned n_mesh,
+		                 unsigned n_plane, bool smooth_filt, cufftType type) const = 0;
 };
 
 template<fp_precision T>
@@ -35,19 +36,22 @@ struct FFT_Settings_T : public FFT_Settings
 	T* data_out_d{};
 	T* data_out_imag_d{};
 	cplx_t<T>* data_fft_d{};
+
 	bool* do_window_d{};
 	unsigned n_batch_m{};
 	unsigned mres_m{};
 	T dm_m{};
 	unsigned n_mesh_m{};
 	unsigned n_plane_m{};
+	bool smooth_filt_m{};
+
 	cufftType type_m{};
 
 	cudaStream_t stream{};
 	cudaEvent_t start{}, stop{};
 
-	explicit FFT_Settings_T(unsigned n_batch, unsigned mres, T dm, unsigned n_mesh, unsigned n_plane) :
-		n_batch_m{ n_batch }, mres_m{ mres }, dm_m{ dm }, n_mesh_m{ n_mesh }, n_plane_m{ n_plane }
+	explicit FFT_Settings_T(unsigned n_batch, unsigned mres, T dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt=true) :
+		n_batch_m{ n_batch }, mres_m{ mres }, dm_m{ dm }, n_mesh_m{ n_mesh }, n_plane_m{ n_plane }, smooth_filt_m{ smooth_filt }
 	{
 		try
 		{
@@ -78,7 +82,7 @@ struct FFT_Settings_T : public FFT_Settings
 			check_cufft_api(cufftSetStream(plan_m, stream), "cuFFT stream association failed");
 
 			initialize_window();
-			initialize_filter(mres, dm, n_plane);
+			initialize_filter(mres, dm, n_plane, smooth_filt);
 		}
 		catch (...)
 		{
@@ -96,13 +100,15 @@ struct FFT_Settings_T : public FFT_Settings
 	FFT_Settings_T(const FFT_Settings_T&) = delete;     // prevent ownership issues from copy construction/assignment
 	FFT_Settings_T& operator=(const FFT_Settings_T&) = delete;
 
-	bool is_same(unsigned n_batch, unsigned mres, double dm, unsigned n_mesh, unsigned n_plane, cufftType type) const override
+	bool is_same(unsigned n_batch, unsigned mres, double dm, unsigned n_mesh,
+		         unsigned n_plane, bool smooth_filt, cufftType type) const override
 	{
 		return n_batch == n_batch_m &&
 			   mres == mres_m &&
 			   T(dm) == dm_m &&
 			   n_plane == n_plane_m && 
 			   n_mesh == n_mesh_m &&
+			   smooth_filt == smooth_filt_m &&
 			   type == type_m;
 	}
 
@@ -137,19 +143,22 @@ private:
 			"CUDA copy window to device constant array failed");
 	}
 
-	void initialize_filter(unsigned mres, T dm, unsigned n_plane = fft_size/2)  // Fourier Filter (tanh smooth bump fcn), FFT normalization, exp(i * m * theta_at_fs)
+	void initialize_filter(unsigned mres, T dm, unsigned n_plane = fft_size/2, bool smooth_filt=true)  // Fourier Filter (tanh smooth bump fcn), FFT normalization, exp(i * m * theta_at_fs)
 	{
 		array<cplx_t<T>, fft_size> filter_h;
 
 		T angle_fs{ n_plane * 2*std::numbers::pi_v<T> / fft_size };
 		auto m_twiddle = [](int i) -> int { return (i < int((fft_size + 1) / 2)) ? i : i - int(fft_size); };
-		auto filter = [&](int m_twid) -> T
+		// smooth filter, step filter
+		auto filter_sm = [&](int m_twid) -> T
 			{ return (1 - std::tanh( (T(std::abs(m_twid)) - T(mres)) / dm )) / (1 + std::tanh(T(mres) / dm)); };
+		auto filter_st = [&](int m_twid) -> T
+			{ return (std::abs(m_twid) <= mres) ? 1.0 : 0.0; };
 
 		for (unsigned i = 0; i < fft_size; i++)
 		{
 			int m{ m_twiddle(i) };
-			T   f{ filter(m) };
+			T   f{ (smooth_filt) ? filter_sm(m) : filter_st(m) };
 			if (fft_size % 2 == 0 && n_plane == fft_size / 2)
 			{
 				filter_h[i].x = f * ((m % 2) ? T(-1.0) : T(1.0)) / fft_size;

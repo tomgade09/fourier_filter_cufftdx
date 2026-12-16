@@ -9,8 +9,37 @@ use_dx = true;
 config = 'Release';  % {'Release', 'Debug'}
 
 lib = 'fourier_filter_cufftdx';
-dll = fullfile(root, 'x64', config, [lib '.dll']);
-assert(isfile(dll), 'Build the requested DLL first: %s', dll);
+
+if ispc
+    shared_lib = fullfile(root, 'x64', config, [lib '.dll']);
+elseif isunix && ~ismac
+    library_name = ['lib' lib '.so'];
+
+    % Optionally specify an absolute CMake build directory, including one
+    % outside the repository. Otherwise discover builds such as build/gcc
+    % and build/clang, whose libraries are under lib/<configuration>.
+    cmake_build_dir = getenv('MATLAB_TEST_BUILD_DIR');
+
+    if ~isempty(cmake_build_dir)
+        shared_lib = fullfile(cmake_build_dir, 'lib', config, library_name);
+    else
+        candidates = dir(fullfile(root, 'build', '**', 'lib', config, library_name));
+
+        assert(~isempty(candidates), ...
+            ['No %s library found under build/**/lib/%s. Build it first or ' ...
+             'set MATLAB_TEST_BUILD_DIR to the absolute CMake build directory.'], ...
+            library_name, config);
+        assert(numel(candidates) == 1, ...
+            ['Multiple %s builds found. Set MATLAB_TEST_BUILD_DIR to the ' ...
+             'absolute CMake build directory you want to use.'], config);
+
+        shared_lib = fullfile(candidates(1).folder, candidates(1).name);
+    end
+else
+    error('This CUDA test supports Windows and Linux.');
+end
+
+assert(isfile(shared_lib), 'Build the requested shared library first: %s', shared_lib);
 
 backend = 'cuFFT';
 if use_dx
@@ -40,11 +69,11 @@ header = regexprep(header, '\<bool\>', 'unsigned char');
 fprintf(fid, '%s', header);
 fclose(fid);
 
-[notfound, warnings] = loadlibrary(dll, wrapper, 'alias', lib);
+[notfound, warnings] = loadlibrary(shared_lib, wrapper, 'alias', lib);
 debug = any(strcmp(libfunctions(lib), 'get_memory_region')) && ...
     ~any(strcmp(notfound, 'get_memory_region'));
 
-fprintf('DLL: %s\nDebug snapshots available: %d\n', dll, debug);
+fprintf('Shared library: %s\nDebug snapshots available: %d\n', shared_lib, debug);
 
 n_fft = 32;
 n_mesh = 1000;

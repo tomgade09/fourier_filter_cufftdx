@@ -105,3 +105,129 @@ Although cuFFTDx itself requires only C++17, this project requires C++20.
 The project can be built using NVIDIA NVCC with Visual Studio/MSVC. Note that MSVC is not officially supported by current cuFFTDx releases.
 
 To build without cuFFTDx, undefine the `USE_DX` preprocessor macro. The conventional cuFFT implementation remains available without MathDx dependencies.
+
+## Build Instructions
+
+The CMake build supports Windows with MSVC and Linux with GCC or LLVM Clang as
+NVCC's host C++ compiler. CUDA code is compiled by **NVCC** in both cases;
+standalone Clang CUDA compilation is not supported by this CMake configuration.
+Choose a host compiler version supported by your installed CUDA Toolkit.
+
+Install CMake 3.29 or newer, Ninja, CUDA 13.x, and the MathDx/cuFFTDx SDK.
+The current source and CMake defaults target the RTX 5090 (`sm_120`), matching
+`SM<1200>` in `kernels_and_such.cu`; changing the GPU target requires keeping
+both settings consistent. Use a CUDA Toolkit version that supports this target.
+
+Run the commands below from the repository root. Replace `CUFFTDX_ROOT` with
+your MathDx installation directory, containing `include/cufftdx.hpp`. This path
+can alternatively be supplied through the `CUFFTDX_ROOT` environment variable.
+CMake, Ninja, and the selected compilers must be available in the build environment.
+
+### Windows
+
+Open an **x64 Native Tools Command Prompt for Visual Studio** or an x64 Visual
+Studio Developer PowerShell, then configure and build:
+
+```powershell
+cmake -S . -B build/cmake-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUFFTDX_ROOT="C:/Users/Tom/opt/nvidia-mathdx-26.10.0-cuda13"
+cmake --build build/cmake-release --parallel 2
+```
+
+The DLL is written to `x64/Release/fourier_filter_cufftdx.dll`. CMake and the
+Visual Studio project use this same output location, so rebuilding replaces the
+existing DLL for that configuration. Unload it from MATLAB before rebuilding.
+CUDA runtime and cuFFT DLLs must be discoverable on `PATH` when running the code.
+
+If CUDA is not discovered automatically, add
+`-DCMAKE_CUDA_COMPILER="C:/path/to/CUDA/bin/nvcc.exe"` to the initial configure
+command.
+
+You can also build without CMake: open the `.slnx` file in Visual Studio, select
+**Release** or **Debug**, and select **Build > Build Solution**.
+
+### Linux: GCC or LLVM Clang
+
+For GCC:
+
+```bash
+cmake -S . -B build/gcc -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCUFFTDX_ROOT=/path/to/mathdx \
+  -DCMAKE_CXX_COMPILER=g++ \
+  -DCMAKE_CUDA_HOST_COMPILER=g++
+cmake --build build/gcc --parallel 2
+```
+
+For LLVM Clang:
+
+```bash
+cmake -S . -B build/clang -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCUFFTDX_ROOT=/path/to/mathdx \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_CUDA_HOST_COMPILER=clang++
+cmake --build build/clang --parallel 2
+```
+
+Use separate build directories when changing compilers. Absolute paths to
+`g++` or `clang++` can be used to select a particular version. If needed, add
+`-DCMAKE_CUDA_COMPILER=/path/to/cuda/bin/nvcc` to the initial configure command.
+
+The shared library is written to
+`<build-directory>/lib/Release/libfourier_filter_cufftdx.so`, for example
+`build/gcc/lib/Release/libfourier_filter_cufftdx.so`. CUDA runtime and cuFFT
+shared libraries must be discoverable by the dynamic loader; if they are not
+configured system-wide, include their directory in `LD_LIBRARY_PATH` before
+starting MATLAB or the benchmark. Linux support has not been build-tested here.
+
+### Debug builds and MATLAB
+
+For Debug, use a separate build directory and replace
+`-DCMAKE_BUILD_TYPE=Release` with `-DCMAKE_BUILD_TYPE=Debug` in the corresponding
+configure command. For example, use `build/cmake-debug` on Windows or
+`build/gcc-debug` on Linux. Debug enables intermediate snapshots and CUDA device
+debugging. Use **Release** for performance comparisons.
+
+Set `config` in `matlab_test.m` to `'Release'` or `'Debug'`. The script loads:
+
+- Windows: `x64/<config>/fourier_filter_cufftdx.dll`.
+- Linux: a matching `libfourier_filter_cufftdx.so` under `build/**/lib/<config>`.
+
+If multiple Linux builds exist, or your build directory is outside the repository,
+select the desired build directory explicitly before running the script:
+
+```matlab
+setenv('MATLAB_TEST_BUILD_DIR', '/absolute/path/to/build/gcc');
+matlab_test
+```
+
+This variable specifies the CMake build directory, not the library file. Clear it
+with `setenv('MATLAB_TEST_BUILD_DIR', '')` to resume automatic discovery.
+Set `use_dx` in the script to `true` for cuFFTDx or `false` for cuFFT; both paths
+record and print the median GPU time. Keep the configuration, data, and filter
+settings identical when comparing them.
+
+### Optional configuration benchmark
+
+Enable the benchmark in an already configured Release build directory.
+On Windows:
+
+```powershell
+cmake -S . -B build/cmake-release -DBUILD_BENCHMARK=ON
+cmake --build build/cmake-release --target bench --parallel 2
+.\build\cmake-release\bin\Release\bench.exe 32003
+```
+
+On Linux, for the GCC build above:
+
+```bash
+cmake -S . -B build/gcc -DBUILD_BENCHMARK=ON
+cmake --build build/gcc --target bench --parallel 2
+./build/gcc/bin/Release/bench 32003
+```
+
+Replace `build/gcc` with `build/clang` to use the Clang-hosted build. The optional
+executable argument is the batch count (default: 32003). The benchmark includes
+the root implementation directly; no duplicate source copies, MATLAB, or prebuilt
+project shared library are required. Its aligned table and final best-settings
+summaries report cuFFTDx timings, with cuFFT providing the correctness reference.

@@ -30,3 +30,6 @@
 !/bench/*.cuh
 !/bench/build.cmd
 !/bench/README.md
+
+# CMake project
+!/CMakeLists.txt

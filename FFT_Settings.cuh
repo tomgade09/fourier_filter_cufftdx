@@ -115,6 +115,8 @@ struct FFT_Settings_T : public FFT_Settings
 private:
 	void cleanup()
 	{
+		nvtxRangePushA("Cleanup");
+
 		if (plan_m)
 			cufftDestroy(plan_m);
 		cudaFree(data_in_d);
@@ -128,6 +130,8 @@ private:
 			cudaEventDestroy(stop);
 		if (stream)
 			cudaStreamDestroy(stream);
+
+		nvtxRangePop(); // End Cleanup
 	}
 
 	void initialize_window()  // Periodic Hann window: 0.5*(1 - cos(2pi.j / N))

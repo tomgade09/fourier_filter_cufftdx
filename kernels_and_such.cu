@@ -99,6 +99,7 @@ Tom Gade, University of Minnesota, 14 December 2026 (initial commit)
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
+#include <nvtx3/nvToolsExt.h>
 
 // Simplifications
 using std::vector;
@@ -437,17 +438,20 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 	check_cuda_api(cudaEventRecord(setT->start, setT->stream), "Start event record failed");
 	
 	#ifndef USE_DX
-	std::cout << "Not compiled with cuFFTDx.  Using cuFFT instead\n";
+	if (use_dx)
+		std::cout << "Not compiled with cuFFTDx.  Using cuFFT instead\n";
 	use_dx = false;
 	#endif
-	
+
 	if (use_dx)
 	{
 		#ifdef USE_DX
+		nvtxRangePushA("cuFFTDx-Based Fused Filter");
 		const unsigned dx_blocks = (n_batch + fft_dx<T>::ffts_per_block - 1) / fft_dx<T>::ffts_per_block;
 		fourier_filter_dx<T><<< dx_blocks, fft_dx<T>::block_dim, fft_dx<T>::shared_memory_size, setT->stream >>>
 			(setT->data_in_d, setT->do_window_d, setT->data_out_d, setT->data_out_imag_d, n_batch, n_mesh);
 		check_cuda_api(cudaGetLastError(), "cuFFTDx Fourier filter kernel failed");
+		nvtxRangePop(); // End cuFFTDx-Based Fused Filter
 
 		// debug output
 		#ifdef _DEBUG
@@ -458,7 +462,8 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 		using FFT = fft_dx<T>;
 
 		static bool printed = false;
-		if (!printed) std::cout
+		if (!printed)
+			std::cout
 			<< "Elements per thread: " << FFT::elements_per_thread << '\n'
 			<< "Input EPT:           " << FFT::input_ept << '\n'
 			<< "Output EPT:          " << FFT::output_ept << '\n'
@@ -467,46 +472,66 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 			<< "Block dim x:         " << FFT::block_dim.x << '\n'
 			<< "Block dim y:         " << FFT::block_dim.y << '\n';
 		printed = true;
-		#endif		
-		#endif
+		#endif // end ifdef DEBUG
+
+		#endif // end ifdef USE_DX
 	}
 	else
 	{
 		const dim3 block{ fft_size * fft_per_blk, 1, 1 };
 		const size_t filter_grid{ (size_t(n_batch) * fft_out_size + block.x - 1) / block.x };
 
+		nvtxRangePushA("cuFFT-Based Filter");
+
+		nvtxRangePushA("Apply Window");
 		apply_window_filter<T, true><<< grid, block, 0, setT->stream >>>
 			(setT->data_in_d, n_batch, setT->do_window_d, n_mesh);
 		check_cuda_api(cudaGetLastError(), "Window apply kernel failed");
+		nvtxRangePop();  // End Apply Window
 
 		#ifdef _DEBUG
+		nvtxRangePushA("Debug Memcpy Async (Post-Window)");
 		step0<T>.resize(size_t(fft_size) * n_batch);
 		check_cuda_api(cudaMemcpyAsync(step0<T>.data(), setT->data_in_d, sizeof(T) * fft_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
+		nvtxRangePop(); // End Debug Memcpy Async (Post-Window)
 		#endif
 
+		nvtxRangePushA("Execute FFT Real to Complex");
 		cufftResult status;
 		if constexpr (std::is_same_v<T, float>)
 			status = cufftExecR2C(setT->plan_m, setT->data_in_d, setT->data_fft_d);
 		else
 			status = cufftExecD2Z(setT->plan_m, setT->data_in_d, setT->data_fft_d);
 		check_cufft_api(status, "cuFFT execution failed");
+		nvtxRangePop(); // End Execute FFT Real to Complex
+
 
 		#ifdef _DEBUG
+		nvtxRangePushA("Debug Memcpy Async (Post-FFT)");
 		step1<cplx_t<T>>.resize(size_t(fft_out_size) * n_batch);
 		check_cuda_api(cudaMemcpyAsync(step1<cplx_t<T>>.data(), setT->data_fft_d, sizeof(cplx_t<T>) * fft_out_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
+		nvtxRangePop(); // End Debug Memcpy Async (Post-FFT)
 		#endif
 
+		nvtxRangePushA("Apply Fourier Filter, Normalization, Local Inverse Reconstruction");
 		apply_window_filter<T, false><<< filter_grid, block, 0, setT->stream >>>(setT->data_fft_d, n_batch);
 		check_cuda_api(cudaGetLastError(), "Filter apply kernel failed");
+		nvtxRangePop(); // End Apply Fourier Filter, Normalization, Local Inverse Reconstruction
 
 		#ifdef _DEBUG
+		nvtxRangePushA("Debug Memcpy Async (Post-Filter)");
 		step2<cplx_t<T>>.resize(size_t(fft_out_size) * n_batch);
 		check_cuda_api(cudaMemcpyAsync(step2<cplx_t<T>>.data(), setT->data_fft_d, sizeof(cplx_t<T>) * fft_out_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
+		nvtxRangePop(); //Debug Memcpy Async (Post-Filter)
 		#endif
 
+		nvtxRangePushA("Apply Reduction Sum");
 		reduce_fourier_coeffs<T><<< grid, block, 0, setT->stream >>>
 			(setT->data_fft_d, setT->data_out_d, setT->data_out_imag_d, n_batch);
 		check_cuda_api(cudaGetLastError(), "Reduction kernel failed");
+		nvtxRangePop(); // End Apply Reduction Sum
+
+		nvtxRangePop(); // End cuFFT-Based Filtering
 	}
 	check_cuda_api(cudaEventRecord(setT->stop, setT->stream), "Stop event record failed");
 	check_cuda_api(cudaStreamSynchronize(setT->stream), "Stream synchronize failed");
@@ -517,9 +542,11 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 		"Cuda Memcpy to host failed");
 	
 	#ifdef _DEBUG
+	nvtxRangePushA("Debug Memcpy Async (Imaginary Residual)");
 	step3<T>.resize(n_batch);
 	check_cuda_api(cudaMemcpy(step3<T>.data(), setT->data_out_imag_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
 		"Cuda Memcpy to host failed");
+	nvtxRangePop(); // End Debug Memcpy Async (Imaginary Residual)
 	#endif
 }
 

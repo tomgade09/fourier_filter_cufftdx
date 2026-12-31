@@ -1,12 +1,17 @@
-%% cuFFT/cuFFTDx regression: analytic periodic input, then optional Hann windowing.
+%% cuFFT, cuFFTDx and Kokkos CPU/GPU regression against MATLAB FFT.
 % All references, DLL calls, diagnostics and plots live in this script.
-% Build x64/Debug or x64/Release first; select via MATLAB_TEST_CONFIG.
-% Set MATLAB_TEST_DX=1 for the fused kernel (only region 3 is exposed).
-% This script vibe coded by codex.
+% Build x64/Debug or x64/Release first; select config below.
+% Optional snapshots: configure with -DGET_INTERMED_MEMORY_REGIONS=ON.
+% Requires BUILD_KOKKOS_FILTER=ON. No caller-side Kokkos initialization.
+
+run_filter_tests();
+
+function run_filter_tests()
+% Function scope ensures cleanup also runs if a check or DLL call throws.
 
 root = fileparts(mfilename('fullpath'));
-use_dx = true;
 config = 'Release';  % {'Release', 'Debug'}
+backends = {'cuFFT', 'cuFFTDx', 'KokkosCPU', 'KokkosGPU'};
 
 lib = 'fourier_filter_cufftdx';
 
@@ -41,27 +46,23 @@ end
 
 assert(isfile(shared_lib), 'Build the requested shared library first: %s', shared_lib);
 
-backend = 'cuFFT';
-if use_dx
-    backend = 'cuFFTDx';
-end
-
-artifacts = fullfile(root, 'test_results', config, backend);
+artifacts = fullfile(root, 'test_results', config, 'all_backends');
 
 if ~isfolder(artifacts)
     mkdir(artifacts);
 end
 
 if libisloaded(lib)
-    unloadlibrary(lib);
+    release_filter_library(lib);
 end
 
 % Expose the optional declaration to MATLAB even though its parser does not
 % inherit the DLL build macros. Missing exports are reported by loadlibrary.
 wrapper = fullfile(artifacts, 'matlab_api.h');
 fid = fopen(wrapper, 'w');
+assert(fid ~= -1, 'Cannot write MATLAB API wrapper: %s', wrapper);
 header = fileread(fullfile(root, 'cuFFTDx_Fourier_Filter.h'));
-header = strrep(header, '#ifdef _DEBUG', '#if 1');
+header = strrep(header, '#ifdef GET_INTERMED_MEMORY_REGIONS', '#if 1');
 
 % MATLAB boolPtr accepts only scalars. Describe the DLL's one-byte bool ABI
 % as unsigned char so window arrays marshal as bytes, without conversion.
@@ -69,9 +70,17 @@ header = regexprep(header, '\<bool\>', 'unsigned char');
 fprintf(fid, '%s', header);
 fclose(fid);
 
-[notfound, warnings] = loadlibrary(shared_lib, wrapper, 'alias', lib);
-debug = any(strcmp(libfunctions(lib), 'get_memory_region')) && ...
-    ~any(strcmp(notfound, 'get_memory_region'));
+[notfound, load_warnings] = loadlibrary(shared_lib, wrapper, 'alias', lib);
+library_guard = onCleanup(@() release_filter_library(lib)); %#ok<NASGU>
+available = setdiff(libfunctions(lib), notfound);
+required = {'execute_filter_DBL', 'execute_filter_FLT', ...
+    'execute_kokkos_filter_DBL', 'execute_kokkos_filter_FLT', ...
+    'get_elapsed_time', 'cleanup_kokkos', 'cleanup'};
+missing = setdiff(required, available);
+assert(isempty(missing), ...
+    'Missing DLL exports: %s. Rebuild with BUILD_KOKKOS_FILTER=ON.', ...
+    strjoin(missing, ', '));
+debug = any(strcmp(available, 'get_memory_region'));
 
 fprintf('Shared library: %s\nDebug snapshots available: %d\n', shared_lib, debug);
 
@@ -91,6 +100,14 @@ results = struct([]);
 case_id = 0;
 smooth_filter = true;
 
+for backend_case = backends
+    backend = backend_case{1};
+    is_kokkos = startsWith(backend, 'Kokkos');
+    use_dx = strcmp(backend, 'cuFFTDx');
+    % The final ABI argument selects cuFFTDx for native calls, GPU for Kokkos.
+    backend_flag = use_dx || strcmp(backend, 'KokkosGPU');
+    check_snapshots = debug && ~is_kokkos;
+
 for precision = {'double', 'single'}
     prec = precision{1};
 
@@ -104,6 +121,9 @@ for precision = {'double', 'single'}
         ptr_type = 'singlePtr';
         bytes = 4;
         tol = 2e-6;
+    end
+    if is_kokkos
+        func = strrep(func, 'execute_filter_', 'execute_kokkos_filter_');
     end
 
     % Analytic Fourier coefficients. DC/Nyquist are real; negative modes
@@ -155,7 +175,7 @@ for precision = {'double', 'single'}
 
         for n_plane = [n_fft/2, 7]
             case_id = case_id + 1;
-            label = sprintf('%s_%s_plane%d', prec, window_mode, n_plane);
+            label = sprintf('%s_%s_%s_plane%d', backend, prec, window_mode, n_plane);
 
             coeff = G .* exp(1i * m * (2 * pi * n_plane / n_fft)) / n_fft;
 
@@ -168,31 +188,45 @@ for precision = {'double', 'single'}
             imag_ref = imag(weighted(1, :) + weighted(end, :)).';
             ref = real(inverse(n_plane+1, :)).';
 
+            % Destroy plans before releasing their backing buffers. Each case
+            % starts clean; warmups and timed trials still reuse its plan.
+            calllib(lib, 'cleanup_kokkos');
+            calllib(lib, 'cleanup');
             p_in = libpointer(ptr_type, data(:));
             p_out = libpointer(ptr_type, nan(n_batch, 1, prec));
             p_window = libpointer('uint8Ptr', uint8(flags));
 
             args = {p_in, p_out, p_window, uint32(n_fft), uint32(n_batch), ...
                 uint32(mres), cast(dm, prec), uint32(n_mesh), ...
-                uint32(n_plane), uint8(smooth_filter), uint8(use_dx)};
+                uint32(n_plane), uint8(smooth_filter), uint8(backend_flag)};
 
             for it = 1:n_warmup
                 calllib(lib, func, args{:});
             end
 
-            gpu_ms = zeros(n_trials, 1);
+            compute_ms = zeros(n_trials, 1);
+            call_ms = zeros(n_trials, 1);
+            trial_errors = zeros(n_trials, 1);
+            trials_passed = true;
 
             for it = 1:n_trials
+                p_out.Value = nan(n_batch, 1, prec);
+                call_timer = tic;
                 calllib(lib, func, args{:});
-                gpu_ms(it) = calllib(lib, 'get_elapsed_time');
+                call_ms(it) = toc(call_timer) * 1000;
+                compute_ms(it) = calllib(lib, 'get_elapsed_time');
+                trial_out = double(p_out.Value(:));
+                trial_errors(it) = max(abs(trial_out - ref));
+                trials_passed = trials_passed && all(isfinite(trial_out)) && ...
+                    trial_errors(it) <= tol * max(1, max(abs(ref)));
             end
 
-            out = double(p_out.Value);
+            out = double(p_out.Value(:));
             names = {'reconstruction'};
             actual = {out};
             expected = {ref};
 
-            if debug
+            if check_snapshots
                 refs = {windowed, transformed(1:n_fft/2+1, :), weighted, imag_ref};
                 regions = 0:3;
 
@@ -222,8 +256,12 @@ for precision = {'double', 'single'}
             end
 
             errors = zeros(1, numel(actual));
-            passed = true;
-            fprintf('\n%s (GPU median %.3f ms)\n', label, median(gpu_ms));
+            input_unchanged = isequal(p_in.Value(:), data(:));
+            passed = trials_passed && input_unchanged;
+            fprintf('\n%s (compute median %.3f ms, call median %.3f ms)\n', ...
+                label, median(compute_ms), median(call_ms));
+            fprintf('  All timed outputs pass: %d; input unchanged: %d\n', ...
+                trials_passed, input_unchanged);
 
             for stage = 1:numel(actual)
                 delta = actual{stage} - expected{stage};
@@ -239,9 +277,14 @@ for precision = {'double', 'single'}
 
             all_pass = all_pass && passed;
             results(case_id).label = label;
+            results(case_id).backend = backend;
+            results(case_id).stages = names;
             results(case_id).errors = errors;
             results(case_id).passed = passed;
-            results(case_id).gpu_ms = gpu_ms;
+            results(case_id).compute_ms = compute_ms;
+            results(case_id).call_ms = call_ms;
+            results(case_id).trial_errors = trial_errors;
+            results(case_id).input_unchanged = input_unchanged;
 
             f = figure('Visible', 'off', 'Position', [100 100 1200 750]);
             tiledlayout(2, 3);
@@ -255,7 +298,7 @@ for precision = {'double', 'single'}
             plot(ref(1:100));
             hold on;
             plot(out(1:100), '--');
-            legend('MATLAB', 'CUDA');
+            legend('MATLAB', backend);
             title('Reconstruction');
 
             nexttile;
@@ -269,7 +312,7 @@ for precision = {'double', 'single'}
             xticklabels(names);
             ylabel('log10 max absolute error');
 
-            if debug && ~use_dx
+            if check_snapshots && ~use_dx
                 nexttile;
                 plot(abs(expected{3}(:, 1)), 'o-');
                 hold on;
@@ -290,9 +333,28 @@ for precision = {'double', 'single'}
     end
 end
 
-save(fullfile(artifacts, 'results.mat'), 'results', 'debug', 'config');
-calllib(lib, 'cleanup');
-unloadlibrary(lib);
+end % backends
+
+% Compute timing is CUDA events for native backends and a fenced Kokkos
+% timer for Kokkos. Call timing also includes transfers and MATLAB overhead.
+save(fullfile(artifacts, 'results.mat'), 'results', 'debug', 'config', ...
+    'backends', 'shared_lib', 'load_warnings');
 
 assert(all_pass, 'One or more numerical comparisons failed; see results and plots.');
-fprintf('\nALL %d %s CASES PASSED (debug=%d).\n', case_id, backend, debug);
+fprintf('\nALL %d CASES PASSED across %d backends (debug=%d).\n', ...
+    case_id, numel(backends), debug);
+end
+
+function release_filter_library(lib)
+if ~libisloaded(lib)
+    return;
+end
+exports = libfunctions(lib);
+if any(strcmp(exports, 'cleanup_kokkos'))
+    calllib(lib, 'cleanup_kokkos');
+end
+if any(strcmp(exports, 'cleanup'))
+    calllib(lib, 'cleanup');
+end
+unloadlibrary(lib);
+end

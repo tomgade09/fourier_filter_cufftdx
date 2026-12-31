@@ -90,16 +90,16 @@ Tom Gade, University of Minnesota, 14 December 2026 (initial commit)
 #include <cufftdx.hpp>
 #endif
 
-// Other includes
+// STL Includes
 #include <cstring>
 #include <bit>
 #include <vector>
-#include <memory>
 #include <iostream>
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
-#include <nvtx3/nvToolsExt.h>
+
+#include "shared_state.hpp"
 
 // Simplifications
 using std::vector;
@@ -110,9 +110,8 @@ using std::cout;
 // Boiler plate setup
 //
 
-// Concept: a restriction to a template typename param - used to restrict FFT types to float, double
-template<typename T>
-concept fp_precision = std::is_same_v<T, float> || std::is_same_v<T, double>;
+template<fp_precision T>
+constexpr cufftType cufft_type{ std::is_same_v<T, float> ? CUFFT_R2C : CUFFT_D2Z };
 
 template<typename C>
 concept cplx_precision = std::is_same_v<C, float2> || std::is_same_v<C, double2>;
@@ -120,15 +119,9 @@ concept cplx_precision = std::is_same_v<C, float2> || std::is_same_v<C, double2>
 template<fp_precision T>  // Define complex type associated with FP precision
 using cplx_t = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
 
-template<fp_precision T>
-constexpr cufftType cufft_type{ std::is_same_v<T, float> ? CUFFT_R2C : CUFFT_D2Z };
-
-
-// Global variables
-constexpr unsigned fft_size{ 32 };            // for this application, fixed size ffts - user input checked at runtime
+// Global variables and constexprs
 constexpr unsigned block_size{ std::clamp(fft_size, 32u, 1024u) };
 constexpr unsigned fft_per_blk{ block_size / fft_size };
-constexpr unsigned fft_out_size{ fft_size/2 + 1 };
 constexpr unsigned shuffle_size{ std::min(std::bit_ceil(fft_size), 32u) };
 constexpr unsigned n_warp_sums{ (block_size + 31) / 32 };  // guaranteed to be less than/equal to 32 because fft < block
 constexpr unsigned reduction_sz{ std::bit_ceil(n_warp_sums) };
@@ -137,6 +130,9 @@ template<fp_precision T> __constant__ T         window_d[fft_size]; // window, o
 template<fp_precision T> __constant__ cplx_t<T> filter_d[fft_size]; // filter, normalization value, and exponential taking mode \tilde{m} to real space
 
 float last_time_ms{};
+
+// Other includes
+#include "FFT_Settings.cuh"  // includes shared_state.hpp as well
 
 #ifdef USE_DX
 // Tuned on RTX 5090 for batches of ~32,000 32-point transforms (normal/full layout).
@@ -157,10 +153,9 @@ using fft_dx = decltype(          // cuFFTDx type analogous to plans used by hos
 #endif
 
 // Project Includes
-#include "FFT_Settings.cuh"
 std::unique_ptr<FFT_Settings> settings{ nullptr };
 
-#ifdef _DEBUG
+#ifdef GET_INTERMED_MEMORY_REGIONS
 template<fp_precision T>
 vector<T> step0{};
 
@@ -325,7 +320,7 @@ __global__ void reduce_fourier_coeffs(cplx_t<T>* data, T* dataout, T* dataout_im
 	if (i_local == 0 && i_fft < n_batch)
 	{
 		dataout[i_fft] = d.x;
-		#ifdef _DEBUG
+		#ifdef GET_INTERMED_MEMORY_REGIONS
 		dataout_imag[i_fft] = d.y;
 		#endif
 	}
@@ -393,7 +388,7 @@ __global__ void fourier_filter_dx(const T* real_in, const bool* do_window, T* re
 	{
         real_out[i_fft] = sum.x;
         
-		#ifdef _DEBUG
+		#ifdef GET_INTERMED_MEMORY_REGIONS
         imag_out[i_fft] = sum.y;
         #endif
     }
@@ -439,7 +434,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 	
 	#ifndef USE_DX
 	if (use_dx)
-		std::cout << "Not compiled with cuFFTDx.  Using cuFFT instead\n";
+		cout << "Not compiled with cuFFTDx.  Using cuFFT instead\n";
 	use_dx = false;
 	#endif
 
@@ -453,8 +448,8 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 		check_cuda_api(cudaGetLastError(), "cuFFTDx Fourier filter kernel failed");
 		nvtxRangePop(); // End cuFFTDx-Based Fused Filter
 
-		// debug output
-		#ifdef _DEBUG
+		// intermediate memory regions output - for debugging and accuracy checking purposes
+		#ifdef GET_INTERMED_MEMORY_REGIONS
 		step0<T>.clear();
 		step1<cplx_t<T>>.clear();
 		step2<cplx_t<T>>.clear();
@@ -463,7 +458,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 
 		static bool printed = false;
 		if (!printed)
-			std::cout
+			cout
 			<< "Elements per thread: " << FFT::elements_per_thread << '\n'
 			<< "Input EPT:           " << FFT::input_ept << '\n'
 			<< "Output EPT:          " << FFT::output_ept << '\n'
@@ -472,7 +467,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 			<< "Block dim x:         " << FFT::block_dim.x << '\n'
 			<< "Block dim y:         " << FFT::block_dim.y << '\n';
 		printed = true;
-		#endif // end ifdef DEBUG
+		#endif // GET_INTERMED_MEMORY_REGIONS
 
 		#endif // end ifdef USE_DX
 	}
@@ -489,7 +484,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 		check_cuda_api(cudaGetLastError(), "Window apply kernel failed");
 		nvtxRangePop();  // End Apply Window
 
-		#ifdef _DEBUG
+		#ifdef GET_INTERMED_MEMORY_REGIONS
 		nvtxRangePushA("Debug Memcpy Async (Post-Window)");
 		step0<T>.resize(size_t(fft_size) * n_batch);
 		check_cuda_api(cudaMemcpyAsync(step0<T>.data(), setT->data_in_d, sizeof(T) * fft_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
@@ -506,7 +501,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 		nvtxRangePop(); // End Execute FFT Real to Complex
 
 
-		#ifdef _DEBUG
+		#ifdef GET_INTERMED_MEMORY_REGIONS
 		nvtxRangePushA("Debug Memcpy Async (Post-FFT)");
 		step1<cplx_t<T>>.resize(size_t(fft_out_size) * n_batch);
 		check_cuda_api(cudaMemcpyAsync(step1<cplx_t<T>>.data(), setT->data_fft_d, sizeof(cplx_t<T>) * fft_out_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
@@ -518,7 +513,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 		check_cuda_api(cudaGetLastError(), "Filter apply kernel failed");
 		nvtxRangePop(); // End Apply Fourier Filter, Normalization, Local Inverse Reconstruction
 
-		#ifdef _DEBUG
+		#ifdef GET_INTERMED_MEMORY_REGIONS
 		nvtxRangePushA("Debug Memcpy Async (Post-Filter)");
 		step2<cplx_t<T>>.resize(size_t(fft_out_size) * n_batch);
 		check_cuda_api(cudaMemcpyAsync(step2<cplx_t<T>>.data(), setT->data_fft_d, sizeof(cplx_t<T>) * fft_out_size * n_batch, cudaMemcpyDeviceToHost, setT->stream), "Debug snapshot copy failed");
@@ -541,7 +536,7 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 	check_cuda_api(cudaMemcpy(dataout, setT->data_out_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
 		"Cuda Memcpy to host failed");
 	
-	#ifdef _DEBUG
+	#ifdef GET_INTERMED_MEMORY_REGIONS
 	nvtxRangePushA("Debug Memcpy Async (Imaginary Residual)");
 	step3<T>.resize(n_batch);
 	check_cuda_api(cudaMemcpy(step3<T>.data(), setT->data_out_imag_d, sizeof(T) * n_batch, cudaMemcpyDeviceToHost),
@@ -549,6 +544,29 @@ void execute_filter(T* datain, T* dataout, bool* do_window, unsigned n_fft, unsi
 	nvtxRangePop(); // End Debug Memcpy Async (Imaginary Residual)
 	#endif
 }
+
+template<fp_precision T>
+FFT_Buffers<T> initialize_fft_settings(unsigned n_batch, unsigned mres, T dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt)
+{
+	bool reinit{ false };
+	if (!settings || !settings->is_same(n_batch, mres, dm, n_mesh, n_plane, smooth_filt, cufft_type<T>))
+	{
+		settings.reset();
+		settings = std::make_unique<FFT_Settings_T<T>>(n_batch, mres, dm, n_mesh, n_plane, smooth_filt);
+		reinit = true;
+	}
+
+	// pointer-to-const
+	const auto* s = static_cast<FFT_Settings_T<T>*>(settings.get());
+
+	return { s->data_in_d, s->data_out_d, s->data_out_imag_d, reinterpret_cast<std::complex<T>*>(s->data_fft_d),
+		     s->do_window_d, &s->window_h, &s->filter_h, reinit };
+}
+
+// explicit template instantiations used in kokkos_fft_cpu_and_gpu.cpp
+template FFT_Buffers<float> initialize_fft_settings<float>(unsigned, unsigned, float, unsigned, unsigned, bool);
+template FFT_Buffers<double> initialize_fft_settings<double>(unsigned, unsigned, double, unsigned, unsigned, bool);
+
 
 //
 // External interface (C-style)
@@ -593,7 +611,7 @@ extern "C"
 	//     - 1: post-transform, cuFFT (not Dx)
 	//     - 2: post-filter/norm/exp, cuFFT (not Dx)
 	//     - 3: imaginary values, post ops, cuFFT (plus Dx)
-	#ifdef _DEBUG
+	#ifdef GET_INTERMED_MEMORY_REGIONS
 	__declspec(dllexport)
 	void get_memory_region(void* arrout, unsigned n_bytes, unsigned rgn, bool dbl)
 	{
@@ -641,7 +659,7 @@ extern "C"
 		}
 		catch (...)
 		{
-			std::cout << "Caller expects wrong size (0: FP, 1: FP2, 2: FP2, 3: FP), or has specifed invalid memory region (valid: 0-3).  No changes to memory made.";
+			cout << "Caller expects wrong size (0: FP, 1: FP2, 2: FP2, 3: FP), or has specifed invalid memory region (valid: 0-3).  No changes to memory made.";
 		}
 	}
 	#endif

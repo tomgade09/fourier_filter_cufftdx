@@ -19,10 +19,7 @@
 !*.hpp
 !*.m
 
-# VS Studio Files
-!*.slnx
-!*.vcxproj
-!*.vcxproj.filters
+# Local Visual Studio solution/project files remain ignored by the default rule.
 
 # Source-only benchmark package
 !/bench/

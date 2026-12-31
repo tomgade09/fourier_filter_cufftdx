@@ -2,13 +2,17 @@
 
 #include <cuda_runtime.h>
 #include <cufft.h>
+#include <nvtx3/nvToolsExt.h>
 #include <cmath>
 #include <numbers>
 #include <string>
 #include <stdexcept>
-#include <array>
-using std::array;
 
+#include "shared_state.hpp"
+
+//
+// Error checking of CUDA API calls
+//
 __forceinline__ void check_cuda_api(cudaError_t err, const char* msg)
 {
 	if (err != cudaSuccess)
@@ -21,6 +25,10 @@ __forceinline__ void check_cufft_api(cufftResult status, const char* msg)
 		throw std::runtime_error(std::string(msg) + ": " + std::to_string(status));
 }
 
+
+//
+// struct FFT_Settings
+//
 struct FFT_Settings
 {
 	virtual ~FFT_Settings() = default;
@@ -50,6 +58,9 @@ struct FFT_Settings_T : public FFT_Settings
 	cudaStream_t stream{};
 	cudaEvent_t start{}, stop{};
 
+	array<T, fft_size> window_h{};
+	array<std::complex<T>, fft_size> filter_h{};
+
 	explicit FFT_Settings_T(unsigned n_batch, unsigned mres, T dm, unsigned n_mesh, unsigned n_plane, bool smooth_filt=true) :
 		n_batch_m{ n_batch }, mres_m{ mres }, dm_m{ dm }, n_mesh_m{ n_mesh }, n_plane_m{ n_plane }, smooth_filt_m{ smooth_filt }
 	{
@@ -68,11 +79,11 @@ struct FFT_Settings_T : public FFT_Settings
 			check_cuda_api(cudaMalloc((void**) &do_window_d, size_t(n_mesh) * sizeof(bool)),
 				"cudaMalloc (do_window_d) failed");
 
-			#ifdef _DEBUG
+			#ifdef GET_INTERMED_MEMORY_REGIONS
 			check_cuda_api(cudaMalloc((void**) &data_out_imag_d, size_t(n_batch) * sizeof(T)),
 				"cudaMalloc (data_out_imag_d) failed");
 			#else
-			data_out_imag_d = nullptr; // not used on device if not _DEBUG defined
+			data_out_imag_d = nullptr; // unused unless GET_INTERMED_MEMORY_REGIONS is defined
 			#endif
 
 			check_cuda_api(cudaStreamCreate(&stream), "Cuda stream create failed");
@@ -136,8 +147,6 @@ private:
 
 	void initialize_window()  // Periodic Hann window: 0.5*(1 - cos(2pi.j / N))
 	{
-		array<T, fft_size> window_h;
-
 		constexpr T factor{ 2*std::numbers::pi_v<T> / fft_size};
 
 		for (unsigned i = 0; i < fft_size; i++)
@@ -149,8 +158,6 @@ private:
 
 	void initialize_filter(unsigned mres, T dm, unsigned n_plane = fft_size/2, bool smooth_filt=true)  // Fourier Filter (tanh smooth bump fcn), FFT normalization, exp(i * m * theta_at_fs)
 	{
-		array<cplx_t<T>, fft_size> filter_h;
-
 		T angle_fs{ n_plane * 2*std::numbers::pi_v<T> / fft_size };
 		auto m_twiddle = [](int i) -> int { return (i < int((fft_size + 1) / 2)) ? i : i - int(fft_size); };
 		// smooth filter, step filter
@@ -165,13 +172,13 @@ private:
 			T   f{ (smooth_filt) ? filter_sm(m) : filter_st(m) };
 			if (fft_size % 2 == 0 && n_plane == fft_size / 2)
 			{
-				filter_h[i].x = f * ((m % 2) ? T(-1.0) : T(1.0)) / fft_size;
-				filter_h[i].y = 0.0;
+				filter_h[i].real(f * ((m % 2) ? T(-1.0) : T(1.0)) / fft_size);
+				filter_h[i].imag(0.0);
 			}
 			else
 			{
-				filter_h[i].x = f * std::cos(T(m) * angle_fs) / fft_size;
-				filter_h[i].y = f * std::sin(T(m) * angle_fs) / fft_size;
+				filter_h[i].real(f * std::cos(T(m) * angle_fs) / fft_size);
+				filter_h[i].imag(f * std::sin(T(m) * angle_fs) / fft_size);
 			}
 		}
 

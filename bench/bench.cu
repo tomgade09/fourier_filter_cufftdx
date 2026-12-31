@@ -1,4 +1,7 @@
 #include "../kernels_and_such.cu"
+#ifdef GET_INTERMED_MEMORY_REGIONS
+#error "Benchmarks require GET_INTERMED_MEMORY_REGIONS to be undefined."
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
